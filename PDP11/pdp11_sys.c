@@ -96,6 +96,7 @@ extern DEVICE dh_dev;
 extern DEVICE dt_dev;
 extern DEVICE rc_dev;
 extern DEVICE rf_dev;
+extern DEVICE sdio_dev;
 extern DEVICE rk_dev;
 extern DEVICE rl_dev;
 extern DEVICE hk_dev;
@@ -184,6 +185,7 @@ DEVICE *sim_devices[] = {
     &dh_dev,
     &rc_dev,
     &rf_dev,
+    &sdio_dev,
     &rk_dev,
     &rl_dev,
     &hk_dev,

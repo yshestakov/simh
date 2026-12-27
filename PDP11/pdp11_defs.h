@@ -699,6 +699,9 @@ typedef t_uint64 t_int_reqs;                            /* large enough bitwise 
 #define INT_TM          (VEC_INT_BIT << INT_V_TM)
 #define INT_RHA         (VEC_INT_BIT << INT_V_RHA)
 #define INT_RR          (VEC_INT_BIT << INT_V_RR)
+#define INT_V_SDIO      31                              /* shares the bit of RR (keep RR disabled) */
+#define INT_SDIO        (VEC_INT_BIT << INT_V_SDIO)
+#define IOBA_SDIO       (IOPAGEBASE + 017400)           /* wb_sdio model, 17777400 */
 #define INT_TS          (VEC_INT_BIT << INT_V_TS)
 #define INT_HK          (VEC_INT_BIT << INT_V_HK)
 #define INT_RQ          (VEC_INT_BIT << INT_V_RQ)
@@ -773,6 +776,7 @@ typedef t_uint64 t_int_reqs;                            /* large enough bitwise 
 #define IPL_TM          5
 #define IPL_RHA         5
 #define IPL_RR          5
+#define IPL_SDIO        5
 #define IPL_TS          5
 #define IPL_HK          5
 #define IPL_RQ          5

@@ -1,0 +1,499 @@
+/* SPDX-License-Identifier: MIT */
+/* pdp11_sdio.c - a SIMH device that models the register interface of wb_sdio (lib/wb_sdio, the ZipCPU SDIO controller behind a 16-bit bridge) and an SD card
+   (SDHC, block addressed) kept in a file: the software model on which the RT-11 handler SD.SYS is developed (docs/rt11_sd.md, tools/simh/README.md).
+
+   What it models (docs/sdcard.md, lib/wb_sdio/rtl/wb_sdio.v, lib/soc/tst/sdlib.s):
+   - 16 registers of 32 bits at 17777400, two words each (low half at +0, high half at +2): a write of the low half is latched, the write of the high half does the
+     32-bit write; the read of the low half does the 32-bit read (the FIFO advances), the read of the high half returns the upper half of that read. The CSR is the word at +074
+     (bit 7 INT, write 1 clears; bit 6 IE; bit 5 ERR, read only): served at once, it does not touch the 32-bit sequence.
+   - CMD (0), ARG (4), FIFOA (010), PHY (020): command word with ERR (bit 15, clears the latched error and lets the command run), CMD (bit 6), reply type R1 / R2 / R1B (bits 9:8),
+     WRITE (10), MEM (11), bit 7 resets the FIFO pointers; the status: bit 14 command busy, bit 11 memory busy, bit 15 ERR, high half bit 4 (bit 20) card busy, bit 6 (bit 22) transfer error.
+   - Cards: CMD0, 8 (echo), 55 / ACMD41 (OCR C0FF8000 after a few tries; the R3 reply latches ERR as the real controller does), 2 (CID to FIFOA), 3 (RCA in the high half of ARG),
+     7 (R1B), 13 (an RCA other than the card's: no answer, the timeout error), 17 (the block to FIFOA), 24 (the block from FIFOA, card busy phase at the end).
+   - Time: a command is busy for CMD_DELAY events, a write has a card busy phase of WR_BUSY events after the data. INT is set when a command is done, a read has arrived, an error occurred;
+     for a write when the card is released (what the board shows: docs/sdcard.md, "the card busy phase").
+   - Interrupt: BR5, vector 0200 (a fixed vector), when INT and IE (the rising edge, and the write that sets IE while INT is set).
+   Test hooks (registers of the device, SHOW / DEPOSIT / SET): FAILN (the next n data commands (17 / 24) end with the timeout error), FAILSKIP (let n data commands pass before that),
+   BADCRC (n: the next n reads set the transfer error bit 22 instead), NCMD, NRD, NWR (counters), LASTCMD. The card is the file attached to SDIO (ATTACH SDIO card.img); a read past the
+   end of the file returns zeros, a write past its end extends it. SIMH writes nothing to the file unless the guest writes (a copy of the image: ATTACH -R makes it read only, and then a write is an error).
+*/
+
+#include "pdp11_defs.h"
+
+#define IOLN_SDIO       0100
+#define SDIO_VEC        0200
+
+#define CMD_DELAY       20                              /* events a command is busy */
+#define RD_DELAY        60                              /* ... a read: the data arrive */
+#define WR_DELAY        80                              /* ... a write: the data go out */
+#define WR_BUSY         400                             /* the card busy phase of a write */
+
+#define F_ERR           0100000
+#define F_CMDBIT        0000100
+#define F_RST           0000200
+#define F_RTYPE         0001400                         /* bits 9:8 */
+#define F_WRITE         0002000
+#define F_MEM           0004000
+#define S_CMDBUSY       0040000
+#define S_MEMBUSY       0004000
+#define SH_CARDBUSY     0000020                         /* high half, bit 20 */
+#define SH_XFERR        0000100                         /* high half, bit 22 */
+#define SH_ACK          0002000                         /* high half, bit 26 */
+
+#define SDC_INT         0000200
+#define SDC_IE          0000100
+#define SDC_ERR         0000040
+
+#define CS_IDLE         0
+#define CS_CMD          1
+#define CS_RDDATA       2
+#define CS_WRDATA       3
+#define CS_WRBUSY       4
+
+uint32 sdio_reg[16];                                    /* 0 CMD (status part), 1 ARG, 4 PHY */
+uint32 sdio_cmdw = 0;                                   /* the command word as written */
+uint32 sdio_stat = 0;                                   /* the status bits that the model keeps */
+uint32 sdio_arg = 0;
+uint32 sdio_phy = 0;
+uint32 sdio_csr_int = 0, sdio_csr_ie = 0;
+uint32 sdio_err = 0;                                    /* the latched ERR (bit 15) */
+uint32 sdio_xferr = 0;
+uint32 sdio_cardbusy = 0;
+uint32 sdio_wlo = 0, sdio_wlo_valid = 0;                /* the latched low half of a write */
+uint32 sdio_rd32 = 0;                                   /* the 32 bit read of the low half */
+uint8  sdio_fifo[512];
+int32  sdio_wptr = 0, sdio_rptr = 0;
+uint32 sdio_state = CS_IDLE;
+uint32 sdio_powered = 0;
+uint32 sdio_cmdok = 0, sdio_cmdto = 0;                  /* r_cmd_ecode: 1 the answer came, 2 timeout */
+uint32 sdio_rca = 0x0001, sdio_selected = 0, sdio_prev55 = 0, sdio_acmd41_n = 0;
+uint32 sdio_ready_tries = 3;
+int32  sdio_failn = 0, sdio_failskip = 0, sdio_badcrc = 0;
+uint32 sdio_ncmd = 0, sdio_nrd = 0, sdio_nwr = 0, sdio_lastcmd = 0;
+uint32 sdio_cur = 0;                                    /* the command in progress */
+uint32 sdio_cur_w = 0;
+t_bool sdio_cur_fail = FALSE;
+t_bool sdio_cmdfail = FALSE;                            /* the last command got no answer: CMD bit 6 stays set (814D on the board) */
+t_bool sdio_cur_xf = FALSE;
+uint32 sdio_cur_lba = 0;
+
+DEVICE sdio_dev;
+t_stat sdio_rd (int32 *data, int32 PA, int32 access);
+t_stat sdio_wr (int32 data, int32 PA, int32 access);
+t_stat sdio_svc (UNIT *uptr);
+t_stat sdio_reset (DEVICE *dptr);
+t_stat sdio_attach (UNIT *uptr, CONST char *cptr);
+t_stat sdio_detach (UNIT *uptr);
+static void sdio_update_int (void);
+
+static DIB sdio_dib = {
+    IOBA_SDIO, IOLN_SDIO, &sdio_rd, &sdio_wr,
+    1, IVCL (SDIO), SDIO_VEC, {NULL}
+    };
+
+static UNIT sdio_unit = { UDATA (&sdio_svc, UNIT_ATTABLE + UNIT_DISABLE, 0), CMD_DELAY };
+
+static REG sdio_reg_tab[] = {
+    { ORDATAD (CMDW, sdio_cmdw, 32, "last command word written") },
+    { ORDATAD (ARG, sdio_arg, 32, "argument / reply") },
+    { ORDATAD (PHY, sdio_phy, 32, "PHY register") },
+    { ORDATAD (INT, sdio_csr_int, 1, "CSR INT") },
+    { ORDATAD (IE, sdio_csr_ie, 1, "CSR IE") },
+    { ORDATAD (ERR, sdio_err, 1, "latched ERR") },
+    { ORDATAD (STATE, sdio_state, 3, "card state machine") },
+    { DRDATAD (FAILN, sdio_failn, 16, "the next n data commands end with the timeout error") },
+    { DRDATAD (FAILSKIP, sdio_failskip, 16, "data commands that pass before FAILN starts") },
+    { DRDATAD (BADCRC, sdio_badcrc, 16, "the next n reads set the transfer error bit") },
+    { DRDATAD (NCMD, sdio_ncmd, 32, "commands") },
+    { DRDATAD (NRD, sdio_nrd, 32, "blocks read (CMD17)") },
+    { DRDATAD (NWR, sdio_nwr, 32, "blocks written (CMD24)") },
+    { ORDATAD (LASTCMD, sdio_lastcmd, 8, "index of the last command") },
+    { NULL }
+    };
+
+static MTAB sdio_mod[] = {
+    { 0 }
+    };
+
+DEVICE sdio_dev = {
+    "SDIO", &sdio_unit, sdio_reg_tab, sdio_mod,
+    1, 8, 31, 1, 8, 8,
+    NULL, NULL, &sdio_reset,
+    NULL, &sdio_attach, &sdio_detach,
+    &sdio_dib, DEV_DISABLE | DEV_DIS | DEV_UBUS | DEV_QBUS, 0,
+    NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL
+    };
+
+static uint32 sdio_q = 0;                               /* INT & IE as it was: irq_o is a pulse on the rising edge, wb_soc latches it until the vector is taken */
+
+static void sdio_update_int (void)
+{
+uint32 now = sdio_csr_int && sdio_csr_ie;
+if (now && !sdio_q)
+    SET_INT (SDIO);                                     /* clearing INT or IE later does NOT withdraw a request that is latched, as on the board */
+sdio_q = now;
+}
+
+static void sdio_set_int (void)                         /* a pulse of the controller: INT is set; the request goes out when IE is set */
+{
+sdio_csr_int = 1;
+sdio_update_int ();
+}
+
+static uint32 sdio_status_low (void)
+{
+/* what the board shows (docs/sdcard.md, the trace of a write): while the command runs 4D58 (command busy, memory busy, write, R1, CMD bit 6, index);
+   command done, memory busy still 0D18; memory idle 0518; all done 0118: the reply type and the index stay */
+uint32 v = sdio_cmdw & (F_RTYPE | 077);
+if (sdio_state == CS_CMD)
+    v |= S_CMDBUSY | F_CMDBIT;
+if ((sdio_state == CS_CMD || sdio_state == CS_RDDATA || sdio_state == CS_WRDATA) && (sdio_cmdw & F_MEM))
+    v |= S_MEMBUSY;
+if ((sdio_state == CS_CMD || sdio_state == CS_WRDATA || sdio_state == CS_WRBUSY) && (sdio_cmdw & F_WRITE))
+    v |= F_WRITE;
+if (sdio_err)
+    v |= F_ERR;
+if (sdio_err && sdio_cmdfail)
+    v |= F_CMDBIT;
+return v & 0177777;
+}
+
+static uint32 sdio_status_high (void)
+{
+uint32 v = (sdio_cmdw >> 16) & SH_ACK;
+if (sdio_cardbusy)
+    v |= SH_CARDBUSY;
+if ((sdio_unit.flags & UNIT_ATT) == 0)
+    v |= 0010;                                          /* bit 19: no card */
+if (sdio_cmdto)
+    v |= 2;                                             /* bits 17:16 = 2: timeout */
+else if (sdio_cmdok)
+    v |= 1;                                             /* = 1: the answer arrived */
+if (sdio_xferr)
+    v |= SH_XFERR;
+return v & 0177777;
+}
+
+static uint32 sdio_read32 (int reg)
+{
+uint32 w;
+switch (reg) {
+    case 0:                                             /* CMD */
+        return (sdio_status_high () << 16) | sdio_status_low ();
+    case 1:                                             /* ARG */
+        return sdio_arg;
+    case 2:                                             /* FIFOA: the next word of the block, the first byte of the card in the top byte */
+        w = ((uint32) sdio_fifo[sdio_rptr & 511] << 24) | ((uint32) sdio_fifo[(sdio_rptr + 1) & 511] << 16) |
+            ((uint32) sdio_fifo[(sdio_rptr + 2) & 511] << 8) | (uint32) sdio_fifo[(sdio_rptr + 3) & 511];
+        sdio_rptr = (sdio_rptr + 4) & 511;
+        return w;
+    case 4:
+        return sdio_phy;
+    default:
+        return 0;
+    }
+}
+
+static t_bool sdio_card_read (uint32 lba, uint8 *buf)
+{
+UNIT *uptr = &sdio_unit;
+memset (buf, 0, 512);
+if ((uptr->flags & UNIT_ATT) == 0)
+    return FALSE;
+if (sim_fseek (uptr->fileref, (t_addr) lba * 512, SEEK_SET))
+    return FALSE;
+sim_fread (buf, 1, 512, uptr->fileref);                 /* a short read leaves zeros */
+return TRUE;
+}
+
+static t_bool sdio_card_write (uint32 lba, const uint8 *buf)
+{
+UNIT *uptr = &sdio_unit;
+if ((uptr->flags & UNIT_ATT) == 0 || (uptr->flags & UNIT_RO))
+    return FALSE;
+if (sim_fseek (uptr->fileref, (t_addr) lba * 512, SEEK_SET))
+    return FALSE;
+if (sim_fwrite (buf, 1, 512, uptr->fileref) != 512)
+    return FALSE;
+fflush (uptr->fileref);
+return TRUE;
+}
+
+static void sdio_start (uint32 cmdw)
+{
+uint32 idx = cmdw & 077;
+sdio_lastcmd = idx;
+sdio_ncmd++;
+sdio_cur = idx;
+sdio_cur_w = cmdw;
+sdio_cur_fail = FALSE;
+sdio_cmdfail = FALSE;
+sdio_cmdok = 0;
+sdio_cmdto = 0;
+sdio_cur_xf = FALSE;
+sdio_cur_lba = sdio_arg;
+sdio_state = CS_CMD;
+sdio_cardbusy = 0;
+sdio_xferr = 0;
+if (idx == 17 || idx == 24) {                           /* a data command: the injected failures */
+    if (sdio_failskip > 0)
+        sdio_failskip--;
+    else if (sdio_failn > 0) {
+        sdio_failn--;
+        sdio_cur_fail = TRUE;
+        }
+    else if (idx == 17 && sdio_badcrc > 0) {
+        sdio_badcrc--;
+        sdio_cur_xf = TRUE;
+        }
+    }
+if (idx == 13 && (sdio_arg >> 16) != sdio_rca)          /* a status request to another RCA: nobody answers */
+    sdio_cur_fail = TRUE;
+sim_activate (&sdio_unit, (idx == 17) ? RD_DELAY : CMD_DELAY);
+}
+
+/* the end of the command phase */
+static void sdio_done (void)
+{
+uint32 idx = sdio_cur;
+uint32 rt = (sdio_cur_w & F_RTYPE) >> 8;
+uint32 cid[4] = { 0xFE343253, 0x44000000, 0x20000002, 0x5201A5E7 };
+int i;
+
+if (sdio_cur_fail) {                                    /* no answer: the timeout error */
+    sdio_err = 1;
+    sdio_cmdto = 1;
+    sdio_cmdfail = TRUE;
+    sdio_state = CS_IDLE;
+    sdio_cardbusy = 0;
+    sdio_set_int ();
+    sdio_prev55 = 0;
+    return;
+    }
+switch (idx) {
+    case 0:
+        sdio_selected = 0;
+        break;
+    case 8:                                             /* echoes the argument */
+        break;
+    case 55:
+        sdio_prev55 = 1;
+        sdio_arg = 0x120;
+        goto finish;
+    case 41:
+        if (sdio_prev55) {                              /* ACMD41 */
+            sdio_acmd41_n++;
+            sdio_arg = (sdio_acmd41_n >= sdio_ready_tries) ? 0xC0FF8000 : 0x40FF8000;
+            sdio_err = 1;                               /* the R3 reply has no CRC: the controller latches the CRC error */
+            sdio_prev55 = 0;
+            goto finish;
+            }
+        break;
+    case 2:                                             /* CID into FIFOA, big endian words */
+        for (i = 0; i < 4; i++) {
+            sdio_fifo[4 * i] = cid[i] >> 24; sdio_fifo[4 * i + 1] = cid[i] >> 16;
+            sdio_fifo[4 * i + 2] = cid[i] >> 8; sdio_fifo[4 * i + 3] = cid[i];
+            }
+        sdio_rptr = 0;
+        sdio_arg = 0;
+        break;
+    case 3:
+        sdio_arg = (sdio_rca << 16) | 0x500;
+        break;
+    case 7:
+        sdio_selected = ((sdio_arg >> 16) == sdio_rca);
+        sdio_arg = 0x700;
+        break;
+    case 13:
+        sdio_arg = 0x900;
+        break;
+    case 17:
+        if (!sdio_card_read (sdio_cur_lba, sdio_fifo)) {
+            sdio_err = 1;
+            sdio_state = CS_IDLE;
+            sdio_set_int ();
+            return;
+            }
+        sdio_nrd++;
+        sdio_rptr = 0;
+        sdio_arg = 0x900;
+        if (sdio_cur_xf) {
+            sdio_xferr = 1;
+            sdio_err = 1;
+            }
+        break;
+    case 24:
+        sdio_arg = 0x900;
+        sdio_cmdok = 1;
+        sdio_cardbusy = 1;                              /* the card busy bit is set from the first sample after the command, as the board shows */
+        sdio_state = CS_WRDATA;                         /* the data go out: the memory is busy */
+        sim_activate (&sdio_unit, WR_DELAY);
+        return;
+    default:
+        sdio_arg = 0x900;
+        break;
+    }
+sdio_prev55 = 0;
+finish:
+(void) rt;
+sdio_cmdok = 1;
+sdio_state = CS_IDLE;
+sdio_set_int ();
+}
+
+t_stat sdio_svc (UNIT *uptr)
+{
+switch (sdio_state) {
+    case CS_CMD:
+        sdio_done ();
+        break;
+    case CS_WRDATA:                                     /* the block is taken from the FIFO, the card is busy until it has written it */
+        if (!sdio_card_write (sdio_cur_lba, sdio_fifo)) {
+            sdio_err = 1;
+            sdio_xferr = 1;
+            sdio_state = CS_IDLE;
+            sdio_set_int ();
+            break;
+            }
+        sdio_nwr++;
+        sdio_wptr = 0;
+        sdio_rptr = 0;
+        sdio_state = CS_WRBUSY;
+        sdio_cardbusy = 1;
+        sim_activate (&sdio_unit, WR_BUSY);
+        break;
+    case CS_WRBUSY:                                     /* released: the one interrupt of a write */
+        sdio_cardbusy = 0;
+        sdio_state = CS_IDLE;
+        sdio_prev55 = 0;
+        sdio_set_int ();
+        break;
+    default:
+        break;
+    }
+return SCPE_OK;
+}
+
+static void sdio_write32 (int reg, uint32 v)
+{
+switch (reg) {
+    case 0:                                             /* CMD */
+        sdio_cmdw = v;
+        if (v & F_ERR) {                                /* carries ERR: clears the latched error and runs */
+            sdio_err = 0;
+            sdio_xferr = 0;
+            }
+        else if (sdio_err)
+            return;                                     /* refused while an error is latched */
+        if (v & F_RST) {                                /* bit 7: the FIFO pointers */
+            sdio_wptr = 0;
+            sdio_rptr = 0;
+            }
+        if ((v & 0300) == F_CMDBIT && sdio_state == CS_IDLE)    /* bits 7:6 = 01: a command */
+            sdio_start (v);
+        break;
+    case 1:
+        sdio_arg = v;
+        break;
+    case 2:                                             /* FIFOA: four bytes, the first one in the top byte */
+        sdio_fifo[sdio_wptr & 511] = v >> 24;
+        sdio_fifo[(sdio_wptr + 1) & 511] = v >> 16;
+        sdio_fifo[(sdio_wptr + 2) & 511] = v >> 8;
+        sdio_fifo[(sdio_wptr + 3) & 511] = v;
+        sdio_wptr = (sdio_wptr + 4) & 511;
+        break;
+    case 4:
+        sdio_phy = v;
+        break;
+    default:
+        break;
+    }
+}
+
+t_stat sdio_rd (int32 *data, int32 PA, int32 access)
+{
+int reg = (PA >> 2) & 017;
+if (reg == 15) {                                        /* the CSR, the low word; the high word reads 0 */
+    if (PA & 2)
+        *data = 0;
+    else
+        *data = (sdio_csr_int ? SDC_INT : 0) | (sdio_csr_ie ? SDC_IE : 0) | (sdio_err ? SDC_ERR : 0);
+    return SCPE_OK;
+    }
+if ((PA & 2) == 0) {                                    /* the low half: the 32 bit read */
+    sdio_rd32 = sdio_read32 (reg);
+    *data = sdio_rd32 & 0177777;
+    }
+else
+    *data = (sdio_rd32 >> 16) & 0177777;
+return SCPE_OK;
+}
+
+t_stat sdio_wr (int32 data, int32 PA, int32 access)
+{
+int reg = (PA >> 2) & 017;
+uint32 v;
+if (reg == 15) {
+    if ((PA & 2) == 0) {
+        sdio_csr_ie = (data >> 6) & 1;
+        if (data & SDC_INT)
+            sdio_csr_int = 0;
+        sdio_update_int ();
+        }
+    return SCPE_OK;
+    }
+if ((PA & 2) == 0) {                                    /* the low half: only latched */
+    if (access == WRITEB) {
+        uint32 mask = (PA & 1) ? 0177400 : 0377;
+        sdio_wlo = (sdio_wlo & ~mask) | (data & mask);
+        }
+    else
+        sdio_wlo = data & 0177777;
+    sdio_wlo_valid = 1;
+    }
+else {
+    v = (data & 0177777) << 16;
+    v |= sdio_wlo_valid ? sdio_wlo : 0;
+    if (!sdio_wlo_valid) {                              /* a lone high half changes only the upper 16 bits */
+        uint32 cur = (reg == 1) ? sdio_arg : (reg == 4) ? sdio_phy : 0;
+        v = (data << 16) | (cur & 0xFFFF);
+        }
+    sdio_wlo_valid = 0;
+    sdio_write32 (reg, v);
+    }
+return SCPE_OK;
+}
+
+t_stat sdio_reset (DEVICE *dptr)
+{
+/* the RESET instruction (init_i of wb_sdio) clears only INT and IE; a command in flight, ERR and the card go on. The full reset is the power-up. */
+sdio_csr_int = 0;
+sdio_csr_ie = 0;
+sdio_q = 0;
+CLR_INT (SDIO);
+if (sdio_powered == 0) {
+    sdio_powered = 1;
+    sdio_err = 0;
+    sdio_xferr = 0;
+    sdio_cardbusy = 0;
+    sdio_state = CS_IDLE;
+    sdio_wlo_valid = 0;
+    sdio_wptr = sdio_rptr = 0;
+    sdio_prev55 = 0;
+    sdio_acmd41_n = 0;
+    sim_cancel (&sdio_unit);
+    }
+return SCPE_OK;
+}
+
+t_stat sdio_attach (UNIT *uptr, CONST char *cptr)
+{
+t_stat r = attach_unit (uptr, cptr);
+return r;
+}
+
+t_stat sdio_detach (UNIT *uptr)
+{
+return detach_unit (uptr);
+}
