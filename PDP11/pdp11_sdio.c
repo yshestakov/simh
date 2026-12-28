@@ -188,6 +188,9 @@ switch (reg) {
             ((uint32) sdio_fifo[(sdio_rptr + 2) & 511] << 8) | (uint32) sdio_fifo[(sdio_rptr + 3) & 511];
         sdio_rptr = (sdio_rptr + 4) & 511;
         return w;
+    case 10:                                            /* FIFOAS (BSWAP = 1): FIFOA with the four bytes reversed: the first byte of the card in bits 7:0 */
+        w = sdio_read32 (2);
+        return (w >> 24) | ((w >> 8) & 0xFF00) | ((w << 8) & 0xFF0000) | (w << 24);
     case 4:
         return sdio_phy;
     default:
@@ -402,6 +405,9 @@ switch (reg) {
         sdio_fifo[(sdio_wptr + 2) & 511] = v >> 8;
         sdio_fifo[(sdio_wptr + 3) & 511] = v;
         sdio_wptr = (sdio_wptr + 4) & 511;
+        break;
+    case 10:                                            /* FIFOAS: the bytes reversed, then as FIFOA (whole words only: the byte selects are not modelled) */
+        sdio_write32 (2, (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24));
         break;
     case 4:
         sdio_phy = v;
