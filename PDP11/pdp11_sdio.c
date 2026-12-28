@@ -49,6 +49,9 @@
 #define CS_RDDATA       2
 #define CS_WRDATA       3
 #define CS_WRBUSY       4
+#define CS_MBLK         5                               /* a block of a CMD18 stream is on its way into a FIFO */
+#define F_FIFOB         0010000                         /* bit 12 of a MEM-only command: the block goes to FIFOB */
+#define PHY_SHDN        0100000                         /* bit 15 of the PHY register: the clock stops between the blocks (needed for CMD18) */
 
 uint32 sdio_reg[16];                                    /* 0 CMD (status part), 1 ARG, 4 PHY */
 uint32 sdio_cmdw = 0;                                   /* the command word as written */
@@ -63,6 +66,11 @@ uint32 sdio_wlo = 0, sdio_wlo_valid = 0;                /* the latched low half 
 uint32 sdio_rd32 = 0;                                   /* the 32 bit read of the low half */
 uint8  sdio_fifo[512];
 int32  sdio_wptr = 0, sdio_rptr = 0;
+uint8  sdio_fifob[512];                                 /* FIFOB: the odd blocks of a CMD18 stream */
+int32  sdio_rptrb = 0;
+t_bool sdio_mstream = FALSE;                            /* a CMD18 stream is open (until CMD12) */
+uint32 sdio_mlba = 0;                                   /* the next block of the stream */
+uint32 sdio_nrd18 = 0, sdio_nstop = 0, sdio_nmblk = 0;  /* CMD18, CMD12, blocks of the streams after the first */
 uint32 sdio_state = CS_IDLE;
 uint32 sdio_powered = 0;
 uint32 sdio_cmdok = 0, sdio_cmdto = 0;                  /* r_cmd_ecode: 1 the answer came, 2 timeout */
@@ -107,6 +115,9 @@ static REG sdio_reg_tab[] = {
     { DRDATAD (NCMD, sdio_ncmd, 32, "commands") },
     { DRDATAD (NRD, sdio_nrd, 32, "blocks read (CMD17)") },
     { DRDATAD (NWR, sdio_nwr, 32, "blocks written (CMD24)") },
+    { DRDATAD (NRD18, sdio_nrd18, 32, "CMD18 commands") },
+    { DRDATAD (NSTOP, sdio_nstop, 32, "CMD12 commands") },
+    { DRDATAD (NMBLK, sdio_nmblk, 32, "blocks of CMD18 streams after the first one (the MEM-only commands)") },
     { ORDATAD (LASTCMD, sdio_lastcmd, 8, "index of the last command") },
     { NULL }
     };
@@ -148,7 +159,7 @@ static uint32 sdio_status_low (void)
 uint32 v = sdio_cmdw & (F_RTYPE | 077);
 if (sdio_state == CS_CMD)
     v |= S_CMDBUSY | F_CMDBIT;
-if ((sdio_state == CS_CMD || sdio_state == CS_RDDATA || sdio_state == CS_WRDATA) && (sdio_cmdw & F_MEM))
+if ((sdio_state == CS_CMD || sdio_state == CS_RDDATA || sdio_state == CS_WRDATA || sdio_state == CS_MBLK) && (sdio_cmdw & F_MEM))
     v |= S_MEMBUSY;
 if ((sdio_state == CS_CMD || sdio_state == CS_WRDATA || sdio_state == CS_WRBUSY) && (sdio_cmdw & F_WRITE))
     v |= F_WRITE;
@@ -188,8 +199,16 @@ switch (reg) {
             ((uint32) sdio_fifo[(sdio_rptr + 2) & 511] << 8) | (uint32) sdio_fifo[(sdio_rptr + 3) & 511];
         sdio_rptr = (sdio_rptr + 4) & 511;
         return w;
+    case 3:                                             /* FIFOB: the same for the second FIFO */
+        w = ((uint32) sdio_fifob[sdio_rptrb & 511] << 24) | ((uint32) sdio_fifob[(sdio_rptrb + 1) & 511] << 16) |
+            ((uint32) sdio_fifob[(sdio_rptrb + 2) & 511] << 8) | (uint32) sdio_fifob[(sdio_rptrb + 3) & 511];
+        sdio_rptrb = (sdio_rptrb + 4) & 511;
+        return w;
     case 10:                                            /* FIFOAS (BSWAP = 1): FIFOA with the four bytes reversed: the first byte of the card in bits 7:0 */
         w = sdio_read32 (2);
+        return (w >> 24) | ((w >> 8) & 0xFF00) | ((w << 8) & 0xFF0000) | (w << 24);
+    case 11:                                            /* FIFOBS (BSWAP = 1) */
+        w = sdio_read32 (3);
         return (w >> 24) | ((w >> 8) & 0xFF00) | ((w << 8) & 0xFF0000) | (w << 24);
     case 4:
         return sdio_phy;
@@ -239,21 +258,21 @@ sdio_cur_lba = sdio_arg;
 sdio_state = CS_CMD;
 sdio_cardbusy = 0;
 sdio_xferr = 0;
-if (idx == 17 || idx == 24) {                           /* a data command: the injected failures */
+if (idx == 17 || idx == 18 || idx == 24) {             /* a data command: the injected failures */
     if (sdio_failskip > 0)
         sdio_failskip--;
     else if (sdio_failn > 0) {
         sdio_failn--;
         sdio_cur_fail = TRUE;
         }
-    else if (idx == 17 && sdio_badcrc > 0) {
+    else if ((idx == 17 || idx == 18) && sdio_badcrc > 0) {
         sdio_badcrc--;
         sdio_cur_xf = TRUE;
         }
     }
 if (idx == 13 && (sdio_arg >> 16) != sdio_rca)          /* a status request to another RCA: nobody answers */
     sdio_cur_fail = TRUE;
-sim_activate (&sdio_unit, (idx == 17) ? RD_DELAY : CMD_DELAY);
+sim_activate (&sdio_unit, (idx == 17 || idx == 18) ? RD_DELAY : CMD_DELAY);
 }
 
 /* the end of the command phase */
@@ -311,6 +330,16 @@ switch (idx) {
     case 13:
         sdio_arg = 0x900;
         break;
+    case 12:                                            /* stop transmission: the stream ends */
+        sdio_mstream = FALSE;
+        sdio_nstop++;
+        sdio_arg = 0x900;
+        break;
+    case 18:                                            /* the first block of a stream goes to FIFOA; the next ones come with the MEM-only commands */
+        sdio_mstream = TRUE;
+        sdio_mlba = sdio_cur_lba + 1;
+        sdio_nrd18++;
+        /* fall through */
     case 17:
         if (!sdio_card_read (sdio_cur_lba, sdio_fifo)) {
             sdio_err = 1;
@@ -366,6 +395,31 @@ switch (sdio_state) {
         sdio_cardbusy = 1;
         sim_activate (&sdio_unit, WR_BUSY);
         break;
+    case CS_MBLK:                                       /* the next block of the stream has arrived */
+        if (sdio_cur_fail) {
+            sdio_err = 1;
+            sdio_cmdto = 1;
+            sdio_cmdfail = TRUE;
+            }
+        else {
+            uint8 *f = (sdio_cmdw & F_FIFOB) ? sdio_fifob : sdio_fifo;
+            if (!sdio_card_read (sdio_mlba, f)) {
+                sdio_err = 1;
+                }
+            else {
+                if (f == sdio_fifob) sdio_rptrb = 0; else sdio_rptr = 0;
+                sdio_nrd++;
+                sdio_nmblk++;
+                sdio_mlba++;
+                if (sdio_cur_xf || (sdio_phy & PHY_SHDN) == 0) {        /* without shdn the clock runs on between the blocks: the data are lost */
+                    sdio_xferr = 1;
+                    sdio_err = 1;
+                    }
+                }
+            }
+        sdio_state = CS_IDLE;
+        sdio_set_int ();
+        break;
     case CS_WRBUSY:                                     /* released: the one interrupt of a write */
         sdio_cardbusy = 0;
         sdio_state = CS_IDLE;
@@ -392,9 +446,29 @@ switch (reg) {
         if (v & F_RST) {                                /* bit 7: the FIFO pointers */
             sdio_wptr = 0;
             sdio_rptr = 0;
+            sdio_rptrb = 0;
             }
         if ((v & 0300) == F_CMDBIT && sdio_state == CS_IDLE)    /* bits 7:6 = 01: a command */
             sdio_start (v);
+        else if ((v & 0300) == 0 && (v & F_MEM) && sdio_mstream && sdio_state == CS_IDLE) {     /* a MEM-only command: the next block of the stream */
+            sdio_cur_w = v;
+            sdio_cur_fail = FALSE;
+            sdio_cur_xf = FALSE;
+            sdio_cmdok = 0;
+            sdio_cmdto = 0;
+            if (sdio_failskip > 0)
+                sdio_failskip--;
+            else if (sdio_failn > 0) {
+                sdio_failn--;
+                sdio_cur_fail = TRUE;
+                }
+            else if (sdio_badcrc > 0) {
+                sdio_badcrc--;
+                sdio_cur_xf = TRUE;
+                }
+            sdio_state = CS_MBLK;
+            sim_activate (&sdio_unit, RD_DELAY);
+            }
         break;
     case 1:
         sdio_arg = v;
@@ -501,5 +575,8 @@ return r;
 
 t_stat sdio_detach (UNIT *uptr)
 {
+if (sdio_ncmd != 0 && getenv ("SDIO_STATS") != NULL)
+    printf ("\r\nSDIO stats: cmds %u, blocks read %u, written %u, CMD18 %u, CMD12 %u, stream blocks after the first %u\r\n",
+        sdio_ncmd, sdio_nrd, sdio_nwr, sdio_nrd18, sdio_nstop, sdio_nmblk);
 return detach_unit (uptr);
 }
