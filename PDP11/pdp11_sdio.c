@@ -85,6 +85,9 @@ uint32 sdio_cp_fb = 0;                                  /* FIFOB selected */
 uint32 sdio_cp_cnt = 0;                                 /* CPCNT as written (0 = 256) */
 uint32 sdio_cp_busy = 0, sdio_cp_done = 0, sdio_cp_err = 0, sdio_csr_cp = 0;
 uint32 sdio_cp_delay = CP_DELAY;
+int32  sdio_cpfailn = 0, sdio_cpfailskip = 0;            /* test hook: the next n copies (after cpfailskip of them) stop with ERR in the middle */
+uint32 sdio_cp_bad = 0;                                 /* this copy fails at the double word sdio_cp_badat */
+uint32 sdio_cp_badat = 0;
 uint32 sdio_ncp = 0, sdio_ncpw = 0, sdio_ncperr = 0;    /* copies started, double words stored, ERR events */
 uint32 sdio_state = CS_IDLE;
 uint32 sdio_powered = 0;
@@ -137,6 +140,8 @@ static REG sdio_reg_tab[] = {
     { ORDATAD (CPERR, sdio_cp_err, 1, "copy engine ERR") },
     { ORDATAD (CPINT, sdio_csr_cp, 1, "CSR CPINT") },
     { DRDATAD (CPDELAY, sdio_cp_delay, 16, "events per double word of a copy") },
+    { DRDATAD (CPFAILN, sdio_cpfailn, 16, "the next n copies stop with ERR in the middle") },
+    { DRDATAD (CPFAILSKIP, sdio_cpfailskip, 16, "copies that pass before CPFAILN starts") },
     { DRDATAD (NCP, sdio_ncp, 32, "copies started") },
     { DRDATAD (NCPW, sdio_ncpw, 32, "double words stored by the copy engine") },
     { DRDATAD (NCPERR, sdio_ncperr, 32, "ERR events of the copy engine") },
@@ -214,7 +219,7 @@ t_stat sdio_cp_svc (UNIT *uptr)                         /* one double word per e
 {
 uint32 w = sdio_read32 (sdio_cp_fb ? 3 : 2);            /* as FIFOAS / FIFOBS: the first byte of the card in the lowest byte */
 w = (w >> 24) | ((w >> 8) & 0xFF00) | ((w << 8) & 0xFF0000) | (w << 24);
-if (!sdio_cp_store (w & 0xFFFF) || !sdio_cp_store ((w >> 16) & 0xFFFF)) {
+if ((sdio_cp_bad && sdio_cp_rem == sdio_cp_badat) || !sdio_cp_store (w & 0xFFFF) || !sdio_cp_store ((w >> 16) & 0xFFFF)) {
     sdio_cp_busy = 0;
     sdio_cp_rem = 0;
     sdio_cp_error ();
@@ -238,6 +243,14 @@ if (sdio_cp_busy) {
     return;
     }
 sdio_cp_fb = (data >> 1) & 1;
+sdio_cp_bad = 0;
+if (sdio_cpfailskip > 0)
+    sdio_cpfailskip--;
+else if (sdio_cpfailn > 0) {
+    sdio_cpfailn--;
+    sdio_cp_bad = 1;
+    sdio_cp_badat = (sdio_cp_cnt ? sdio_cp_cnt : 256) / 2;        /* in the middle of the block */
+    }
 sdio_cp_done = 0;
 sdio_cp_busy = 1;
 sdio_cp_rem = sdio_cp_cnt ? sdio_cp_cnt : 256;
@@ -741,5 +754,7 @@ t_stat sdio_detach (UNIT *uptr)
 if (sdio_ncmd != 0 && getenv ("SDIO_STATS") != NULL)
     printf ("\r\nSDIO stats: cmds %u, blocks read %u, written %u, CMD18 %u, CMD12 %u, stream blocks after the first %u\r\n",
         sdio_ncmd, sdio_nrd, sdio_nwr, sdio_nrd18, sdio_nstop, sdio_nmblk);
+if (sdio_ncp != 0 && getenv ("SDIO_STATS") != NULL)
+    printf ("SDIO copy engine: copies %u, double words %u, ERR events %u\r\n", sdio_ncp, sdio_ncpw, sdio_ncperr);
 return detach_unit (uptr);
 }
