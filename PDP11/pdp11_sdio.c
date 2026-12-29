@@ -13,6 +13,12 @@
    - Time: a command is busy for CMD_DELAY events, a write has a card busy phase of WR_BUSY events after the data. INT is set when a command is done, a read has arrived, an error occurred;
      for a write when the card is released (what the board shows: docs/sdcard.md, "the card busy phase").
    - Interrupt: BR5, vector 0200 (a fixed vector), when INT and IE (the rising edge, and the write that sets IE while INT is set).
+   - The copy engine (lib/wb_sdio COPY = 1, docs/wb-sdcopy.md): CPADR (register 12, 17777460 / 62), CPCNT (13, 17777464), CPCTL (14, 17777470, write: bit 0 GO, bit 1 FIFOB) and
+     CPSTA (the high half of 14, 17777472: bit 15 BUSY, 14 DONE, 13 ERR; write 1 to bit 14 / 13 clears), CSR bit 4 CPINT (set when a copy ends, DONE or ERR; write 1 clears; IE enables the
+     interrupt). A copy reads count (0 = 256) words of 32 bits from FIFOA / FIFOB (as FIFOAS: the first byte of the card in the lowest byte) and stores them to memory at CPADR, low half
+     first, one double word per CPDELAY events (a second unit of the device), while the CPU goes on. ERR: GO, CPADR or CPCNT written while BUSY (the copy goes on), a write of CMD or a
+     read of a FIFO register while BUSY (the copy goes on), an address in the I/O page (the copy stops, nothing is written there) or beyond the memory (the bus timeout of the board).
+     The registers are not touched by the other 32-bit accesses, as the CSR. INIT (the RESET instruction) stops a copy and clears DONE, ERR and CPINT.
    Test hooks (registers of the device, SHOW / DEPOSIT / SET): FAILN (the next n data commands (17 / 24) end with the timeout error), FAILSKIP (let n data commands pass before that),
    BADCRC (n: the next n reads set the transfer error bit 22 instead), NCMD, NRD, NWR (counters), LASTCMD. The card is the file attached to SDIO (ATTACH SDIO card.img); a read past the
    end of the file returns zeros, a write past its end extends it. SIMH writes nothing to the file unless the guest writes (a copy of the image: ATTACH -R makes it read only, and then a write is an error).
@@ -27,6 +33,7 @@
 #define RD_DELAY        60                              /* ... a read: the data arrive */
 #define WR_DELAY        80                              /* ... a write: the data go out */
 #define WR_BUSY         400                             /* the card busy phase of a write */
+#define CP_DELAY        2                               /* events per double word of a copy (SDIO CPDELAY) */
 
 #define F_ERR           0100000
 #define F_CMDBIT        0000100
@@ -43,6 +50,7 @@
 #define SDC_INT         0000200
 #define SDC_IE          0000100
 #define SDC_ERR         0000040
+#define SDC_CP          0000020                         /* CPINT */
 
 #define CS_IDLE         0
 #define CS_CMD          1
@@ -71,6 +79,13 @@ int32  sdio_rptrb = 0;
 t_bool sdio_mstream = FALSE;                            /* a CMD18 stream is open (until CMD12) */
 uint32 sdio_mlba = 0;                                   /* the next block of the stream */
 uint32 sdio_nrd18 = 0, sdio_nstop = 0, sdio_nmblk = 0;  /* CMD18, CMD12, blocks of the streams after the first */
+uint32 sdio_cp_adr = 0;                                 /* the byte address of the next word of the copy (22 bits, even) */
+uint32 sdio_cp_rem = 0;                                 /* double words left */
+uint32 sdio_cp_fb = 0;                                  /* FIFOB selected */
+uint32 sdio_cp_cnt = 0;                                 /* CPCNT as written (0 = 256) */
+uint32 sdio_cp_busy = 0, sdio_cp_done = 0, sdio_cp_err = 0, sdio_csr_cp = 0;
+uint32 sdio_cp_delay = CP_DELAY;
+uint32 sdio_ncp = 0, sdio_ncpw = 0, sdio_ncperr = 0;    /* copies started, double words stored, ERR events */
 uint32 sdio_state = CS_IDLE;
 uint32 sdio_powered = 0;
 uint32 sdio_cmdok = 0, sdio_cmdto = 0;                  /* r_cmd_ecode: 1 the answer came, 2 timeout */
@@ -89,6 +104,7 @@ DEVICE sdio_dev;
 t_stat sdio_rd (int32 *data, int32 PA, int32 access);
 t_stat sdio_wr (int32 data, int32 PA, int32 access);
 t_stat sdio_svc (UNIT *uptr);
+t_stat sdio_cp_svc (UNIT *uptr);
 t_stat sdio_reset (DEVICE *dptr);
 t_stat sdio_attach (UNIT *uptr, CONST char *cptr);
 t_stat sdio_detach (UNIT *uptr);
@@ -99,7 +115,12 @@ static DIB sdio_dib = {
     1, IVCL (SDIO), SDIO_VEC, {NULL}
     };
 
-static UNIT sdio_unit = { UDATA (&sdio_svc, UNIT_ATTABLE + UNIT_DISABLE, 0), CMD_DELAY };
+static UNIT sdio_units[] = {
+    { UDATA (&sdio_svc, UNIT_ATTABLE + UNIT_DISABLE, 0), CMD_DELAY },
+    { UDATA (&sdio_cp_svc, UNIT_DIS, 0), 1 }                    /* the copy engine */
+    };
+#define sdio_unit       (sdio_units[0])
+#define sdio_cp_unit    (sdio_units[1])
 
 static REG sdio_reg_tab[] = {
     { ORDATAD (CMDW, sdio_cmdw, 32, "last command word written") },
@@ -108,6 +129,17 @@ static REG sdio_reg_tab[] = {
     { ORDATAD (INT, sdio_csr_int, 1, "CSR INT") },
     { ORDATAD (IE, sdio_csr_ie, 1, "CSR IE") },
     { ORDATAD (ERR, sdio_err, 1, "latched ERR") },
+    { ORDATAD (CPADR, sdio_cp_adr, 22, "copy engine: byte address of the next word") },
+    { DRDATAD (CPREM, sdio_cp_rem, 9, "copy engine: double words left") },
+    { ORDATAD (CPFB, sdio_cp_fb, 1, "copy engine: FIFOB selected") },
+    { ORDATAD (CPBUSY, sdio_cp_busy, 1, "copy engine BUSY") },
+    { ORDATAD (CPDONE, sdio_cp_done, 1, "copy engine DONE") },
+    { ORDATAD (CPERR, sdio_cp_err, 1, "copy engine ERR") },
+    { ORDATAD (CPINT, sdio_csr_cp, 1, "CSR CPINT") },
+    { DRDATAD (CPDELAY, sdio_cp_delay, 16, "events per double word of a copy") },
+    { DRDATAD (NCP, sdio_ncp, 32, "copies started") },
+    { DRDATAD (NCPW, sdio_ncpw, 32, "double words stored by the copy engine") },
+    { DRDATAD (NCPERR, sdio_ncperr, 32, "ERR events of the copy engine") },
     { ORDATAD (STATE, sdio_state, 3, "card state machine") },
     { DRDATAD (FAILN, sdio_failn, 16, "the next n data commands end with the timeout error") },
     { DRDATAD (FAILSKIP, sdio_failskip, 16, "data commands that pass before FAILN starts") },
@@ -128,7 +160,7 @@ static MTAB sdio_mod[] = {
 
 DEVICE sdio_dev = {
     "SDIO", &sdio_unit, sdio_reg_tab, sdio_mod,
-    1, 8, 31, 1, 8, 8,
+    2, 8, 31, 1, 8, 8,
     NULL, NULL, &sdio_reset,
     NULL, &sdio_attach, &sdio_detach,
     &sdio_dib, DEV_DISABLE | DEV_DIS | DEV_UBUS | DEV_QBUS, 0,
@@ -140,7 +172,7 @@ static uint32 sdio_q = 0;                               /* INT & IE as it was: i
 
 static void sdio_update_int (void)
 {
-uint32 now = sdio_csr_int && sdio_csr_ie;
+uint32 now = (sdio_csr_int || sdio_csr_cp) && sdio_csr_ie;
 if (now && !sdio_q)
     SET_INT (SDIO);                                     /* clearing INT or IE later does NOT withdraw a request that is latched, as on the board */
 sdio_q = now;
@@ -150,6 +182,124 @@ static void sdio_set_int (void)                         /* a pulse of the contro
 {
 sdio_csr_int = 1;
 sdio_update_int ();
+}
+
+
+static void sdio_cp_event (void)                        /* the end of a copy, or an error: CPINT */
+{
+sdio_csr_cp = 1;
+sdio_update_int ();
+}
+
+static void sdio_cp_error (void)                        /* ERR (the copy goes on unless the caller stops it) */
+{
+sdio_cp_err = 1;
+sdio_ncperr++;
+sdio_cp_event ();
+}
+
+static uint32 sdio_read32 (int reg);
+
+static t_bool sdio_cp_store (uint16 w)                  /* one word to the memory; FALSE: the I/O page or no memory (the engine stops with ERR) */
+{
+uint32 pa = sdio_cp_adr & 017777776;
+if (pa >= IOPAGEBASE || pa >= MEMSIZE)
+    return FALSE;
+M[pa >> 1] = w;
+sdio_cp_adr = (pa + 2) & 017777776;
+return TRUE;
+}
+
+t_stat sdio_cp_svc (UNIT *uptr)                         /* one double word per event */
+{
+uint32 w = sdio_read32 (sdio_cp_fb ? 3 : 2);            /* as FIFOAS / FIFOBS: the first byte of the card in the lowest byte */
+w = (w >> 24) | ((w >> 8) & 0xFF00) | ((w << 8) & 0xFF0000) | (w << 24);
+if (!sdio_cp_store (w & 0xFFFF) || !sdio_cp_store ((w >> 16) & 0xFFFF)) {
+    sdio_cp_busy = 0;
+    sdio_cp_rem = 0;
+    sdio_cp_error ();
+    return SCPE_OK;
+    }
+sdio_ncpw++;
+if (--sdio_cp_rem == 0) {
+    sdio_cp_busy = 0;
+    sdio_cp_done = 1;
+    sdio_cp_event ();
+    }
+else
+    sim_activate (&sdio_cp_unit, sdio_cp_delay ? sdio_cp_delay : 1);
+return SCPE_OK;
+}
+
+static void sdio_cp_go (uint32 data)
+{
+if (sdio_cp_busy) {
+    sdio_cp_error ();
+    return;
+    }
+sdio_cp_fb = (data >> 1) & 1;
+sdio_cp_done = 0;
+sdio_cp_busy = 1;
+sdio_cp_rem = sdio_cp_cnt ? sdio_cp_cnt : 256;
+sdio_ncp++;
+sim_activate (&sdio_cp_unit, sdio_cp_delay ? sdio_cp_delay : 1);
+}
+
+static t_stat sdio_cp_rd (int reg, int hi, int32 *data)
+{
+*data = 0;
+if (reg == 12)
+    *data = hi ? ((sdio_cp_adr >> 16) & 077) : (sdio_cp_adr & 0177776);
+else if (reg == 14)
+    *data = hi ? ((sdio_cp_busy ? 0100000 : 0) | (sdio_cp_done ? 0040000 : 0) | (sdio_cp_err ? 0020000 : 0)) : (sdio_cp_fb << 1);
+return SCPE_OK;                                         /* CPCNT reads 0 */
+}
+
+static void sdio_cp_wr (int reg, int hi, int32 data, int32 access, int32 PA)
+{
+int sel0 = (access != WRITEB) || ((PA & 1) == 0);
+int sel1 = (access != WRITEB) || ((PA & 1) != 0);
+if (reg == 12 || reg == 13) {
+    if (sdio_cp_busy) {
+        sdio_cp_error ();                               /* ignored */
+        return;
+        }
+    if (reg == 12) {
+        if (hi)
+            sdio_cp_adr = (sdio_cp_adr & 0177776) | ((data & 077) << 16);
+        else
+            sdio_cp_adr = (sdio_cp_adr & ~0177776) | (data & 0177776);
+        }
+    else if (!hi)
+        sdio_cp_cnt = data & 0377;
+    return;
+    }
+if (!hi) {
+    if (sel0 && (data & 1))
+        sdio_cp_go (data);
+    }
+else if (sel1) {
+    if (data & 040000)
+        sdio_cp_done = 0;
+    if (data & 020000)
+        sdio_cp_err = 0;
+    }
+}
+
+static void sdio_cp_viol (void)                         /* a CPU access that disturbs the read pointer while the engine uses it */
+{
+if (sdio_cp_busy)
+    sdio_cp_error ();
+}
+
+static void sdio_cp_init (void)                         /* INIT (the RESET instruction) */
+{
+sim_cancel (&sdio_cp_unit);
+sdio_cp_busy = 0;
+sdio_cp_done = 0;
+sdio_cp_err = 0;
+sdio_csr_cp = 0;
+sdio_cp_rem = 0;
 }
 
 static uint32 sdio_status_low (void)
@@ -498,10 +648,14 @@ if (reg == 15) {                                        /* the CSR, the low word
     if (PA & 2)
         *data = 0;
     else
-        *data = (sdio_csr_int ? SDC_INT : 0) | (sdio_csr_ie ? SDC_IE : 0) | (sdio_err ? SDC_ERR : 0);
+        *data = (sdio_csr_int ? SDC_INT : 0) | (sdio_csr_ie ? SDC_IE : 0) | (sdio_err ? SDC_ERR : 0) | (sdio_csr_cp ? SDC_CP : 0);
     return SCPE_OK;
     }
-if ((PA & 2) == 0) {                                    /* the low half: the 32 bit read */
+if (reg >= 12 && reg <= 14)
+    return sdio_cp_rd (reg, (PA & 2) != 0, data);
+if ((PA & 2) == 0) {
+    if (reg == 2 || reg == 3 || reg == 10 || reg == 11)
+        sdio_cp_viol ();                                    /* the low half: the 32 bit read */
     sdio_rd32 = sdio_read32 (reg);
     *data = sdio_rd32 & 0177777;
     }
@@ -519,8 +673,14 @@ if (reg == 15) {
         sdio_csr_ie = (data >> 6) & 1;
         if (data & SDC_INT)
             sdio_csr_int = 0;
+        if (data & SDC_CP)
+            sdio_csr_cp = 0;
         sdio_update_int ();
         }
+    return SCPE_OK;
+    }
+if (reg >= 12 && reg <= 14) {
+    sdio_cp_wr (reg, (PA & 2) != 0, data, access, PA);
     return SCPE_OK;
     }
 if ((PA & 2) == 0) {                                    /* the low half: only latched */
@@ -540,6 +700,8 @@ else {
         v = (data << 16) | (cur & 0xFFFF);
         }
     sdio_wlo_valid = 0;
+    if (reg == 0)
+        sdio_cp_viol ();                                /* CMD write while a copy runs */
     sdio_write32 (reg, v);
     }
 return SCPE_OK;
@@ -551,6 +713,7 @@ t_stat sdio_reset (DEVICE *dptr)
 sdio_csr_int = 0;
 sdio_csr_ie = 0;
 sdio_q = 0;
+sdio_cp_init ();
 CLR_INT (SDIO);
 if (sdio_powered == 0) {
     sdio_powered = 1;
